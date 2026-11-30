@@ -46,6 +46,9 @@ public partial class SettingsViewModel : ObservableObject
     private bool alwaysPastePlainText;
 
     [ObservableProperty]
+    private bool confirmOnExit = true;
+
+    [ObservableProperty]
     private ObservableCollection<string> excludedApplications = new();
 
     public SettingsViewModel(
@@ -62,6 +65,18 @@ public partial class SettingsViewModel : ObservableObject
 
     public int[] RetentionOptions { get; } = { 1, 7, 30, 90, 0 };
 
+    /// <summary>下拉框索引与保留天数的映射（ComboBoxItem 的 Tag 是字符串，无法直接绑定到 int）。</summary>
+    public int RetentionIndex
+    {
+        get => Array.IndexOf(RetentionOptions, RetentionDays);
+        set
+        {
+            if (value >= 0 && value < RetentionOptions.Length) RetentionDays = RetentionOptions[value];
+        }
+    }
+
+    partial void OnRetentionDaysChanged(int value) => OnPropertyChanged(nameof(RetentionIndex));
+
     public void Load()
     {
         var settings = _settingsService.Current;
@@ -74,6 +89,7 @@ public partial class SettingsViewModel : ObservableObject
         ImageCompression = settings.ImageCompression;
         PauseMonitoring = settings.PauseMonitoring;
         AlwaysPastePlainText = settings.AlwaysPastePlainText;
+        ConfirmOnExit = settings.ConfirmOnExit;
         ExcludedApplications = new ObservableCollection<string>(settings.ExcludedApplications);
         HotkeyStatus = _hotkeyService.IsRegistered ? "热键已注册" : "热键未注册（点击保存后重试）";
     }
@@ -91,6 +107,7 @@ public partial class SettingsViewModel : ObservableObject
         settings.PauseMonitoring = PauseMonitoring;
         settings.PauseUntil = null;
         settings.AlwaysPastePlainText = AlwaysPastePlainText;
+        settings.ConfirmOnExit = ConfirmOnExit;
         settings.ExcludedApplications = ExcludedApplications.ToList();
         _settingsService.Save(settings);
 

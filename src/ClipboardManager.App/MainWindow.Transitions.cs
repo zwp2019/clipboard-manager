@@ -7,8 +7,41 @@ namespace ClipboardManager.App;
 public sealed partial class MainWindow
 {
     private static readonly TimeSpan DismissDuration = TimeSpan.FromMilliseconds(180);
+    private static readonly TimeSpan ShowDuration = TimeSpan.FromMilliseconds(200);
     private Task? _dismissTask;
     private CancellationTokenSource? _dismissCts;
+
+    /// <summary>入场动画：与收起对称的淡入 + 上滑，避免面板“啪”地一下出现。</summary>
+    private void PrepareShowAnimation()
+    {
+        var visual = ElementCompositionPreview.GetElementVisual(RootGrid);
+        visual.Opacity = 0;
+        visual.Offset = new Vector3(0, 20, 0);
+    }
+
+    private void PlayShowAnimation()
+    {
+        var visual = ElementCompositionPreview.GetElementVisual(RootGrid);
+        try
+        {
+            var easing = visual.Compositor.CreateCubicBezierEasingFunction(new Vector2(0, 0), new Vector2(0.2f, 1));
+            var fade = visual.Compositor.CreateScalarKeyFrameAnimation();
+            fade.InsertKeyFrame(0, 0);
+            fade.InsertKeyFrame(1, 1, easing);
+            fade.Duration = ShowDuration;
+            var slide = visual.Compositor.CreateScalarKeyFrameAnimation();
+            slide.InsertKeyFrame(0, 20);
+            slide.InsertKeyFrame(1, 0, easing);
+            slide.Duration = ShowDuration;
+            visual.StartAnimation("Opacity", fade);
+            visual.StartAnimation("Offset.Y", slide);
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "Launcher show animation failed; showing immediately");
+            ResetDismissAnimation();
+        }
+    }
 
     public Task HideWindowAsync()
     {

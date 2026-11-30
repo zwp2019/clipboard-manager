@@ -24,7 +24,7 @@ public sealed partial class MainWindow
         CopyNotice.Severity = success ? InfoBarSeverity.Success : InfoBarSeverity.Error;
         CopyNotice.Message = message;
         CopyNotice.IsOpen = true;
-        _copyNoticeTimer.Interval = TimeSpan.FromSeconds(success ? 3 : 8);
+        _copyNoticeTimer.Interval = TimeSpan.FromSeconds(success ? 2 : 8);
         _copyNoticeTimer.Start();
     }
     private DispatcherTimer CreateCopyNoticeTimer()

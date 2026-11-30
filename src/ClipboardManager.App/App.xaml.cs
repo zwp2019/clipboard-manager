@@ -2,6 +2,7 @@ using ClipboardManager.Application;
 using ClipboardManager.Contracts;
 using ClipboardManager.Data;
 using ClipboardManager.Infrastructure;
+using ClipboardManager.Infrastructure.Interop;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.UI.Dispatching;
@@ -17,9 +18,11 @@ namespace ClipboardManager.App;
 public partial class App : Microsoft.UI.Xaml.Application, IDisposable
 {
     private const string SingleInstanceMutexName = "Local\\ClipboardManager.SingleInstance";
+    private const string ActivateEventName = "Local\\ClipboardManager.Activate";
 
     private ServiceProvider? _services;
     private Mutex? _singleInstanceMutex;
+    private EventWaitHandle? _activateEvent;
     private MainWindow? _mainWindow;
     private SettingsWindow? _settingsWindow;
     private ILogger<App>? _logger;
@@ -37,6 +40,9 @@ public partial class App : Microsoft.UI.Xaml.Application, IDisposable
 
     internal static bool IsPreview => Environment.GetCommandLineArgs().Contains("--preview", StringComparer.Ordinal)
         || string.Equals(Path.GetFileName(Environment.ProcessPath), "ClipboardManager.Preview.exe", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsSilentStart => !IsPreview
+        && Environment.GetCommandLineArgs().Contains(AutoStartService.SilentArgument, StringComparer.Ordinal);
 
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
@@ -113,24 +119,40 @@ public partial class App : Microsoft.UI.Xaml.Application, IDisposable
                 retryTimer.Start();
             }
 
-            // 剪贴板管道（规范 §11）
+            // 剪贴板管道（规范 §11）：自启时让出开机高峰期，延迟几秒再开始监听。
             var pipeline = _services.GetRequiredService<ClipboardPipelineService>();
-            if (!IsPreview) pipeline.Start();
+            if (!IsPreview)
+            {
+                if (IsSilentStart) RunAfterDelay(TimeSpan.FromSeconds(3), pipeline.Start);
+                else pipeline.Start();
+            }
 
             // 历史过期后台清理（规范 §40）
             if (!IsPreview) _ = _services.GetRequiredService<IHistoryCleanupService>().StartAsync(CancellationToken.None);
 
             // 开机自启状态同步（规范 §32）
             var autoStart = _services.GetRequiredService<IAutoStartService>();
-            if (!IsPreview) settingsService.Update(s => s.AutoStart = autoStart.IsEnabled());
+            if (!IsPreview)
+            {
+                settingsService.Update(s => s.AutoStart = autoStart.IsEnabled());
+                if (autoStart.IsEnabled()) autoStart.MigrateLegacyEntry();
+            }
 
             if (IsPreview) await SeedPreviewAsync();
 
-            // 启动即以底部横幅形态显示（Paste 风格 Dock 栏）。
-            _mainWindow.PositionNearCursor();
-            _mainWindow.ShowWindow();
-            _ = _mainWindow.RefreshForOpeningAsync();
             RootElement = _mainWindow.Content as FrameworkElement;
+
+            // 开机自启时静默驻留托盘，不在登录桌面上突然弹出 Dock 栏；手动启动才直接展示。
+            if (!IsSilentStart)
+            {
+                _mainWindow.PositionNearCursor();
+                _mainWindow.ShowWindow();
+                _ = _mainWindow.RefreshForOpeningAsync();
+            }
+            else
+            {
+                RunAfterDelay(TimeSpan.FromSeconds(6), () => _ = _mainWindow.WarmUpAsync());
+            }
 
             LogMessages.Started(_logger);
         }
@@ -151,10 +173,66 @@ public partial class App : Microsoft.UI.Xaml.Application, IDisposable
         return services.BuildServiceProvider();
     }
 
+    private void RunAfterDelay(TimeSpan delay, Action action)
+    {
+        var timer = _dispatcherQueue!.CreateTimer();
+        timer.Interval = delay;
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) => action();
+        timer.Start();
+    }
+
     private bool AcquireSingleInstance()
     {
-        _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName + (IsPreview ? ".Preview" : ""), out var createdNew);
-        return createdNew;
+        var suffix = IsPreview ? ".Preview" : "";
+        _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName + suffix, out var createdNew);
+        var activateName = ActivateEventName + suffix;
+        if (!createdNew)
+        {
+            // 已有实例在运行：通知它唤起面板，而不是让用户点了没反应。
+            try
+            {
+                using var existing = EventWaitHandle.OpenExisting(activateName);
+                existing.Set();
+            }
+            catch (Exception ex) when (ex is WaitHandleCannotBeOpenedException or UnauthorizedAccessException)
+            {
+            }
+
+            return false;
+        }
+
+        _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, activateName);
+        var listener = new Thread(() =>
+        {
+            try
+            {
+                while (_activateEvent?.WaitOne() == true)
+                {
+                    _dispatcherQueue?.TryEnqueue(ActivateLauncher);
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "ActivateListener",
+        };
+        listener.Start();
+        return true;
+    }
+
+    private void ActivateLauncher()
+    {
+        if (_mainWindow?.IsVisible == true)
+        {
+            _mainWindow.ShowWindow();
+            return;
+        }
+
+        ShowLauncher();
     }
 
     private void OnHotkeyPressed(object? sender, EventArgs e)
@@ -187,7 +265,7 @@ public partial class App : Microsoft.UI.Xaml.Application, IDisposable
                 break;
 
             case TrayCommand.Quit:
-                _dispatcherQueue?.TryEnqueue(ExitApplication);
+                _dispatcherQueue?.TryEnqueue(ConfirmAndExit);
                 break;
         }
     }
@@ -303,6 +381,22 @@ public partial class App : Microsoft.UI.Xaml.Application, IDisposable
         _settingsWindow.Activate();
     }
 
+    private void ConfirmAndExit()
+    {
+        if (_services!.GetRequiredService<ISettingsService>().Current.ConfirmOnExit && !IsPreview)
+        {
+            // MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST；窗口可能处于隐藏状态，故不指定所有者。
+            const uint flags = 0x4 | 0x20 | 0x100 | 0x10000 | 0x40000;
+            const int idYes = 6;
+            if (NativeMethods.MessageBoxW(nint.Zero, "退出后将停止记录剪贴板内容，确定要退出吗？", "退出剪贴板管理器", flags) != idYes)
+            {
+                return;
+            }
+        }
+
+        ExitApplication();
+    }
+
     private void ExitApplication()
     {
         try
@@ -329,6 +423,8 @@ public partial class App : Microsoft.UI.Xaml.Application, IDisposable
     /// </summary>
     public void Dispose()
     {
+        _activateEvent?.Dispose();
+        _activateEvent = null;
         _singleInstanceMutex?.Dispose();
         _singleInstanceMutex = null;
         GC.SuppressFinalize(this);

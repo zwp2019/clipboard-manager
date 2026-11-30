@@ -90,6 +90,9 @@ public interface IAutoStartService
     void Enable();
 
     void Disable();
+
+    /// <summary>已启用时，把旧格式（无静默启动参数）的启动项升级为带 --autostart 的当前格式。</summary>
+    void MigrateLegacyEntry();
 }
 
 /// <summary>

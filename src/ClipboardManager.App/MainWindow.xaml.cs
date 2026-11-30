@@ -37,8 +37,40 @@ public sealed partial class MainWindow : Window, IDisposable
 
     public LauncherViewModel ViewModel { get; }
 
-    /// <summary>窗口当前是否可见（用于快捷键切换显隐）。</summary>
-    public bool IsVisible => NativeMethods.IsWindowVisible(_hwnd);
+    /// <summary>窗口当前是否可见（用于快捷键切换显隐）；预热期间的屏外窗口不算。</summary>
+    public bool IsVisible => !_warming && NativeMethods.IsWindowVisible(_hwnd);
+
+    private bool _warming;
+
+    /// <summary>
+    /// 静默启动后在屏外无焦点地预热一次：提前完成 XAML 布局、标签栏与数据加载，
+    /// 之后第一次按热键即可立即弹出。预热期间用户若唤起面板则让位给正常显示流程。
+    /// </summary>
+    public async Task WarmUpAsync()
+    {
+        if (IsVisible) return;
+        _warming = true;
+        try
+        {
+            NativeMethods.SetWindowPos(_hwnd, nint.Zero, -32000, -32000, 0, 0,
+                NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
+            _appWindow.Show(false);
+            await RefreshForOpeningAsync();
+            await Task.Delay(500);
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "Launcher warm-up failed");
+        }
+        finally
+        {
+            if (_warming)
+            {
+                _warming = false;
+                _appWindow.Hide();
+            }
+        }
+    }
 
     /// <summary>请求隐藏（Esc / 复制后）。</summary>
     public event EventHandler? HideRequested;
@@ -289,8 +321,13 @@ public sealed partial class MainWindow : Window, IDisposable
 
     public void ShowWindow()
     {
+        var wasVisible = IsVisible;
+        _warming = false;
         CancelDismissAnimation();
+        var animate = !wasVisible && !App.IsPreview && new Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        if (animate) PrepareShowAnimation();
         Activate();
+        if (animate) PlayShowAnimation();
         if (_searchOpen) SearchBox.Focus(FocusState.Programmatic);
         else HistoryList.Focus(FocusState.Programmatic);
     }

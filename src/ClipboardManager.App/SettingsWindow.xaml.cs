@@ -4,6 +4,7 @@ using ClipboardManager.App.Controls;
 using ClipboardManager.App.Services;
 using ClipboardManager.Contracts;
 using ClipboardManager.Infrastructure;
+using ClipboardManager.Infrastructure.Interop;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -41,6 +42,37 @@ public sealed partial class SettingsWindow : Window
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         _glassBackdrop = new GlassWindowBackdrop(this, SettingsRoot);
         Closed += (_, _) => _glassBackdrop.Dispose();
+
+        // 设置窗口由 App 常驻持有：关闭 = 隐藏，下次可直接再次打开。
+        AppWindow.Closing += (_, args) =>
+        {
+            args.Cancel = true;
+            AppWindow.Hide();
+        };
+        ConfigureSize();
+    }
+
+    private void ConfigureSize()
+    {
+        var dpi = NativeMethods.GetDpiForWindow(_hwnd);
+        var scale = (dpi == 0 ? 96 : dpi) / 96.0;
+        var area = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Primary).WorkArea;
+        var width = Math.Min((int)(760 * scale), area.Width - 40);
+        var height = Math.Min((int)(860 * scale), area.Height - 40);
+        AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(
+            area.X + (area.Width - width) / 2,
+            area.Y + (area.Height - height) / 2,
+            width,
+            height));
+    }
+
+    public Visibility ShowWhenEmpty(int count) => count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    private void ExcludeAppBox_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter) return;
+        AddExcludedApp_Click(sender, e);
+        e.Handled = true;
     }
 
     // ---- 热键捕获（规范 §28）----
@@ -250,12 +282,12 @@ public sealed partial class SettingsWindow : Window
     private void SaveButton_Click(object sender, RoutedEventArgs e)
     {
         ViewModel.Save();
-        Close();
+        AppWindow.Hide();
     }
 
     private void CancelButton_Click(object sender, RoutedEventArgs e)
     {
-        Close();
+        AppWindow.Hide();
     }
 
     // ---- 对话框辅助 ----
